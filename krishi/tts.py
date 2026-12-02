@@ -1,20 +1,54 @@
-"""Text-to-speech via Silk, streaming (phone) and one-shot (web)."""
+"""Text-to-speech, streaming (phone) and one-shot (web).
+
+Providers (config.TTS_PROVIDER):
+  azure: Microsoft Azure neural voices, one per Indian language, reads native scripts.
+  silk:  Silk API, single Hindi voice that reads Roman-script Hindi.
+"""
 import asyncio
 import logging
 import re
+from xml.sax.saxutils import escape
 
 import requests
 
-from . import audio, config, llm
+from . import audio, config, llm, phrases
 
 log = logging.getLogger("krishi.tts")
 
 _DEVANAGARI = re.compile(r"[ऀ-ॿ]")
 _MARKDOWN = re.compile(r"[*#_`>~]+")
 
+# Default Azure neural voice per language (override with AZURE_VOICES). Check names in the
+# Azure voice gallery if you change regions: availability can differ.
+AZURE_DEFAULT_VOICES = {
+    "hi": "hi-IN-SwaraNeural",
+    "en": "en-IN-NeerjaNeural",
+    "mr": "mr-IN-AarohiNeural",
+    "gu": "gu-IN-DhwaniNeural",
+    "pa": "pa-IN-VaaniNeural",
+    "bn": "bn-IN-TanishaaNeural",
+    "ta": "ta-IN-PallaviNeural",
+    "te": "te-IN-ShrutiNeural",
+    "kn": "kn-IN-SapnaNeural",
+    "ml": "ml-IN-SobhanaNeural",
+    "or": "or-IN-SubhasiniNeural",
+    "ur": "ur-IN-GulNeural",
+}
+AZURE_LOCALES = {
+    "hi": "hi-IN", "en": "en-IN", "mr": "mr-IN", "gu": "gu-IN", "pa": "pa-IN", "bn": "bn-IN",
+    "ta": "ta-IN", "te": "te-IN", "kn": "kn-IN", "ml": "ml-IN", "or": "or-IN", "ur": "ur-IN",
+}
+AZURE_RATE = 16000  # raw-16khz-16bit-mono-pcm
+
 
 def enabled() -> bool:
+    if config.TTS_PROVIDER == "azure":
+        return bool(config.AZURE_SPEECH_KEY)
     return bool(config.SILK_ENDPOINT and config.SILK_API_KEY)
+
+
+def sample_rate() -> int:
+    return AZURE_RATE if config.TTS_PROVIDER == "azure" else config.SILK_SAMPLE_HZ
 
 
 def clean_for_speech(text: str) -> str:
@@ -45,45 +79,61 @@ def prepare(text: str) -> str:
     return text
 
 
-def _payload(text: str) -> dict:
-    return {
-        "text": text,
-        "model": config.SILK_VOICE_ID,
-        "voice_id": config.SILK_VOICE_ID,
-        "format": "pcm_s16le",
-        "sample_rate": config.SILK_SAMPLE_HZ,
-    }
+# ---------- request builders ----------
+
+def azure_voice(lang: str) -> tuple[str, str]:
+    code = phrases.base(lang)
+    locale = AZURE_LOCALES.get(code, "hi-IN")
+    voice = config.AZURE_VOICES.get(locale) or AZURE_DEFAULT_VOICES.get(code) or AZURE_DEFAULT_VOICES["hi"]
+    return locale, voice
 
 
-def _headers() -> dict:
-    return {"Authorization": f"Bearer {config.SILK_API_KEY}", "Content-Type": "application/json"}
+def azure_ssml(text: str, lang: str) -> str:
+    locale, voice = azure_voice(lang)
+    return (f"<speak version='1.0' xml:lang='{locale}'><voice name='{voice}'>"
+            f"<prosody rate='-8%'>{escape(text)}</prosody></voice></speak>")
 
 
-def synthesize_wav(text: str) -> bytes:
+def _request(text: str, lang: str, *, raw: bool, stream: bool) -> requests.Response:
+    if config.TTS_PROVIDER == "azure":
+        url = f"https://{config.AZURE_SPEECH_REGION}.tts.speech.microsoft.com/cognitiveservices/v1"
+        headers = {
+            "Ocp-Apim-Subscription-Key": config.AZURE_SPEECH_KEY,
+            "Content-Type": "application/ssml+xml",
+            "X-Microsoft-OutputFormat": "raw-16khz-16bit-mono-pcm" if raw else "riff-16khz-16bit-mono-pcm",
+            "User-Agent": "krishi-mitra",
+        }
+        return requests.post(url, data=azure_ssml(text, lang).encode("utf-8"), headers=headers,
+                             stream=stream, timeout=15)
+    payload = {"text": text, "model": config.SILK_VOICE_ID, "voice_id": config.SILK_VOICE_ID,
+               "format": "pcm_s16le", "sample_rate": config.SILK_SAMPLE_HZ}
+    headers = {"Authorization": f"Bearer {config.SILK_API_KEY}", "Content-Type": "application/json"}
+    return requests.post(config.SILK_ENDPOINT, json=payload, headers=headers, stream=stream, timeout=15)
+
+
+def synthesize_wav(text: str, lang: str = "hi") -> bytes:
     """Blocking one-shot synthesis, returns WAV bytes ('' if TTS is not configured or fails)."""
     if not enabled():
         return b""
     try:
-        r = requests.post(config.SILK_ENDPOINT, json=_payload(prepare(text)), headers=_headers(), timeout=20)
+        r = _request(prepare(text), lang, raw=False, stream=False)
         r.raise_for_status()
     except requests.RequestException as e:
-        log.warning("Silk synthesis failed: %s", e)
+        log.warning("TTS synthesis failed: %s", e)
         return b""
     body = r.content
-    return body if body.startswith(b"RIFF") else audio.pcm_to_wav(body, config.SILK_SAMPLE_HZ)
+    return body if body.startswith(b"RIFF") else audio.pcm_to_wav(body, sample_rate())
 
 
-async def stream_pcm(text: str):
-    """Async generator of raw PCM16 chunks from Silk's streaming response.
+async def stream_pcm(text: str, lang: str = "hi"):
+    """Async generator of raw PCM16 chunks at sample_rate().
 
     Raises requests.RequestException if the request itself fails, so callers can fall back.
     """
     if not enabled():
         return
     spoken = await asyncio.to_thread(prepare, text)
-    resp = await asyncio.to_thread(
-        requests.post, config.SILK_ENDPOINT, json=_payload(spoken), headers=_headers(), stream=True, timeout=15
-    )
+    resp = await asyncio.to_thread(_request, spoken, lang, raw=True, stream=True)
     resp.raise_for_status()
 
     loop = asyncio.get_running_loop()
@@ -121,7 +171,7 @@ async def stream_pcm(text: str):
             if not header_done and head:
                 loop.call_soon_threadsafe(queue.put_nowait, audio.strip_wav_header(head))
         except Exception as e:  # noqa: BLE001
-            log.warning("Silk stream broke: %s", e)
+            log.warning("TTS stream broke: %s", e)
         finally:
             resp.close()
             loop.call_soon_threadsafe(queue.put_nowait, None)

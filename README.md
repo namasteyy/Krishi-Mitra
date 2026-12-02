@@ -21,10 +21,10 @@ Built to make AI genuinely useful for the 60%+ of Indians whose first interface 
 ```
 Farmer's phone ─► Twilio ─► /voice/incoming (TwiML) ─► /voice/stream (WebSocket, 8 kHz μ-law)
                                                           │
-          Deepgram streaming STT ◄────────────────────────┤
+     Azure (or Deepgram) streaming STT ◄──────────────────┤
                  │ final transcript                       │
                  ▼                                        │
-          Gemini chat (streamed, tool calls) ── sentences ─► Silk TTS ─► μ-law frames ─► caller
+          Gemini chat (streamed, tool calls) ── sentences ─► Azure (or Silk) TTS ─► μ-law ─► caller
                  │
    get_mandi_prices · get_weather · get_scheme_info · get_crop_advisory · save_farmer_profile
 ```
@@ -33,8 +33,24 @@ Farmer's phone ─► Twilio ─► /voice/incoming (TwiML) ─► /voice/stream
 - **Honest prices:** live Agmarknet data from data.gov.in. If the district has no data it falls back to other mandis in the state and says so. If nothing is available it says that and offers the MSP. It never invents a price.
 - **Crops:** about 40 crops with Hindi, Roman and some regional names, and MSP values for the current season (`krishi/crops.py`).
 - **Schemes:** 8 central schemes with helplines. State schemes plug into `STATE_SCHEMES` in `krishi/schemes.py` once verified.
+- **Multilingual:** with Azure AI Speech, the bot detects the caller's language as they speak (up to 10 from `AZURE_LANGUAGES`). It replies in that language with a matching neural voice, and the fixed phrases (greeting, "one moment", the silence prompt, goodbye) are translated too (`krishi/phrases.py`). The caller's language is remembered for their next call.
 - **Real-time:** replies stream sentence by sentence, the caller can interrupt the bot, Twilio marks track playback, Deepgram reconnects, and the bot prompts after silence and hangs up after a long silence.
 - **Security:** Twilio signature checks on webhooks and the media stream. Outbound calls and tokens need `APP_ACCESS_CODE`, and outbound calls only go to `OUTBOUND_ALLOWED_NUMBERS`.
+
+## Speech provider: Azure AI Speech (free tier)
+
+The default listener and voice is Microsoft Azure AI Speech on the **free F0 tier**. It doesn't expire: every month you get 5 hours of real-time speech recognition and 0.5 million characters of neural text-to-speech. That is roughly 100 calls of 3 minutes each per month.
+
+1. Create a free Azure account at https://azure.microsoft.com/free. A card is asked for to verify identity, but the F0 tier is not charged.
+2. In the Azure portal, create a **Speech** resource and choose pricing tier **Free F0** and region **Central India**.
+3. Copy **Key 1** and the region into `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`.
+4. Set `AZURE_LANGUAGES` to the languages your farmers speak.
+
+Limits of the free tier:
+- Free F0 allows only a small number of calls at the same time, so it suits a pilot. Upgrade the same resource to Standard S0 (pay per use) when needed. Nothing else changes.
+- When the monthly free hours run out, recognition stops until the next month. The bot apologises and the call ends.
+
+Deepgram and Silk still work: leave `AZURE_SPEECH_KEY` empty, or set `STT_PROVIDER` / `TTS_PROVIDER`.
 
 ## Run locally
 
@@ -73,11 +89,13 @@ Phone calls keep a WebSocket open for the whole call, and call state lives in me
 | `krishi/crops.py` | Crop names and MSP (**update MSP each season**) |
 | `krishi/schemes.py` | Central and state schemes |
 | `krishi/profiles.py` | Farmer profiles by phone number |
-| `krishi/tts.py`, `krishi/audio.py` | Silk TTS and μ-law conversion |
+| `krishi/stt.py` | Streaming speech recognition (Azure with language detection, or Deepgram) |
+| `krishi/tts.py`, `krishi/audio.py` | Text-to-speech (Azure voices per language, or Silk) and μ-law conversion |
+| `krishi/phrases.py` | Fixed phrases in 10 languages (**have native speakers review**) |
 | `krishi/security.py` | Twilio signature checks and access code |
 
 ## Known limitations
 
-- **Languages:** Deepgram `nova-3` understands Hindi and English only, and the Silk voice speaks Hindi. To support Marathi, Telugu, Tamil and other languages, swap in an Indic STT/TTS provider (for example Sarvam or Google Chirp). The prompt already replies in the caller's language.
+- **Languages:** works best with 3–5 candidate languages in `AZURE_LANGUAGES`. Hinglish may be detected as either Hindi or English. The phrase translations in `krishi/phrases.py` should be checked by native speakers. Check the Punjabi voice name (`pa-IN-VaaniNeural`) in the Azure voice gallery, and override it with `AZURE_VOICES` if needed.
 - **State schemes** are not filled in yet.
 - **Crop advice** comes from Gemini with safety rules, not from a verified knowledge base, and it always points farmers to their KVK before they spray chemicals.
