@@ -1,9 +1,9 @@
-fastapi
-uvicorn[standard]
-python-multipart
-python-dotenv
-deepgram-sdk
-google-genai
-requests
-twilio
-audioop-lts
+fastapi>=0.165,<1
+uvicorn[standard]>=0.55,<1
+python-multipart>=0.0.34
+python-dotenv>=1.2,<2
+deepgram-sdk>=7.20,<8
+google-genai>=3.6,<4
+requests>=2.34,<3
+twilio>=9.13,<10
+audioop-lts>=0.2.2; python_version >= "3.13"

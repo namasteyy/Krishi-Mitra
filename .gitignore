@@ -3,3 +3,6 @@ __pycache__/
 .venv/
 *.pyc
 .vercel
+node_modules/
+.pytest_cache/
+*.db

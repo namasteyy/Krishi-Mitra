@@ -125,6 +125,18 @@
             cursor: not-allowed;
         }
 
+        .field {
+            width: 100%;
+            margin-bottom: 12px;
+            padding: 12px 14px;
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            background: #fff;
+            font-family: var(--mono);
+            font-size: 14px;
+            color: var(--ink);
+        }
+
         .status-container {
             text-align: center;
             margin-top: 20px;
@@ -158,6 +170,8 @@
         <h1 class="card-title">कृषि मित्र</h1>
         <div class="card-subtitle">a voice companion for the Indian farmer</div>
 
+        <input id="access-code" class="field" type="password" placeholder="Access code / एक्सेस कोड" autocomplete="current-password">
+        <input id="phone" class="field" type="tel" placeholder="+91… (optional, must be allow-listed)" autocomplete="tel">
         <button id="callback-btn" class="btn">📲 मुझे कॉल करें / Call me back</button>
 
         <div class="status-container">
@@ -176,14 +190,24 @@
             statusSub.innerText = english;
         }
 
+        const codeInput  = document.getElementById('access-code');
+        const phoneInput = document.getElementById('phone');
+        codeInput.value  = localStorage.getItem('krishiAccessCode') || '';
+
         callbackBtn.addEventListener('click', async () => {
             try {
                 callbackBtn.disabled = true;
+                localStorage.setItem('krishiAccessCode', codeInput.value);
                 updateStatus("आपके नंबर पर कॉल भेजी जा रही है...", "Dialing your phone...");
-                const res = await fetch("/api/call/outbound", { method: "POST" });
+                const body = phoneInput.value.trim() ? { to: phoneInput.value.trim() } : {};
+                const res = await fetch("/api/call/outbound", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", "X-Access-Code": codeInput.value },
+                    body: JSON.stringify(body),
+                });
                 const data = await res.json();
-                if (data.error) {
-                    throw new Error(data.error);
+                if (!res.ok || data.error) {
+                    throw new Error(data.error || data.detail || ("HTTP " + res.status));
                 }
                 updateStatus("कॉल भेज दी गई — अपना फ़ोन उठाएँ", "Call placed — please answer your phone");
             } catch (err) {
