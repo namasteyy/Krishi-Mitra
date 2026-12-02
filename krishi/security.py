@@ -1,11 +1,12 @@
 """Request authentication: Twilio webhook signatures and the app access code."""
+
 import hmac
 import logging
 
 from fastapi import HTTPException, Request
 from twilio.request_validator import RequestValidator
 
-from . import config
+from krishi import config
 
 log = logging.getLogger("krishi.security")
 _warned = False

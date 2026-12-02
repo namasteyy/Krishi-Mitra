@@ -1,4 +1,5 @@
 """Environment-driven settings. Everything is read once at import time."""
+
 import os
 
 from dotenv import load_dotenv
@@ -35,9 +36,7 @@ AZURE_LANGUAGES = [
     x.strip() for x in os.getenv("AZURE_LANGUAGES", "hi-IN,en-IN,mr-IN,gu-IN,pa-IN").split(",") if x.strip()
 ][:10]
 # Optional voice overrides, e.g. "hi-IN=hi-IN-MadhurNeural,ta-IN=ta-IN-ValluvarNeural"
-AZURE_VOICES = dict(
-    pair.split("=", 1) for pair in os.getenv("AZURE_VOICES", "").split(",") if "=" in pair
-)
+AZURE_VOICES = dict(pair.split("=", 1) for pair in os.getenv("AZURE_VOICES", "").split(",") if "=" in pair)
 AZURE_SILENCE_MS = _int("AZURE_SILENCE_MS", 800)
 
 # Which providers to use. Default: Azure when a key is set, otherwise Deepgram / Silk.
@@ -68,9 +67,7 @@ OUTBOUND_ALLOWED_NUMBERS = [
     n.strip() for n in os.getenv("OUTBOUND_ALLOWED_NUMBERS", "").split(",") if n.strip()
 ]
 # Public hostname (no scheme) that Twilio reaches this server on, e.g. "krishi.example.com".
-PUBLIC_HOST = (
-    os.getenv("PUBLIC_HOST", "").replace("https://", "").replace("http://", "").rstrip("/")
-)
+PUBLIC_HOST = os.getenv("PUBLIC_HOST", "").replace("https://", "").replace("http://", "").rstrip("/")
 # Check X-Twilio-Signature on webhooks and the media-stream handshake.
 TWILIO_VALIDATE_SIGNATURE = _bool("TWILIO_VALIDATE_SIGNATURE", True)
 
