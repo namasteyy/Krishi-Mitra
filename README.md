@@ -1,101 +1,144 @@
-# Krishi Mitra
+<div align="center">
 
-Built an end-to-end multilingual voice agent that lets farmers call a phone number and ask questions in Hindi about mandi prices, government schemes, and farming advice — no app, no typing, no literacy barrier.
+# 🌾 Krishi Mitra
 
-AI / ML stack I worked with:
+**A farmer dials a phone number, asks a question in their own language, and gets an answer from live government data.**
 
-a) LLM orchestration with Google Gemini — designed a tool-calling agent with custom function definitions (live mandi price lookup via data.gov.in, structured scheme retrieval) so the model reasons over real data instead of hallucinating.
+No app, no typing, no literacy barrier.
 
-b) Real-time speech pipeline — Deepgram for streaming STT, Gemini for reasoning, and a TTS layer over WebSockets for sub-second turn-taking.
+[![CI](https://github.com/namasteyy/Krishi-Mitra/actions/workflows/ci.yml/badge.svg)](https://github.com/namasteyy/Krishi-Mitra/actions/workflows/ci.yml)
+![Python 3.13](https://img.shields.io/badge/python-3.13-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-009688?logo=fastapi&logoColor=white)
+![Code style: ruff](https://img.shields.io/badge/code%20style-ruff-D7FF64)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-c) Prompt engineering — crafted a domain-specific system prompt ("Kisan Sahayak") to keep responses grounded, conversational, and culturally aware in Hindi.
+[Architecture](docs/architecture.md) · [Configuration](docs/configuration.md) · [Deployment](docs/deployment.md) · [Extending](docs/extending.md)
 
-d) Telephony integration — Twilio Voice + TwiML with an outbound callback flow, bridging PSTN audio (μ-law 8kHz) to the AI pipeline via audioop resampling.
+</div>
 
-e) Hindi ↔ English normalization — built a commodity translation layer so Hindi crop names map cleanly to government API schemas.
-Engineering: FastAPI · WebSockets · Vercel serverless deployment · async Python.
+---
 
-Built to make AI genuinely useful for the 60%+ of Indians whose first interface is a voice call, not a screen. 🇮🇳
+> *Example call (illustrative figures)*
+>
+> **Farmer** (Marathi): *"नाशिकला आज कांद्याचा भाव काय आहे?"*
+> **Kisan Sahayak**: *"आज लासलगाव मंडीत कांद्याचा भाव सुमारे पंधराशे रुपये क्विंटल आहे, ही आजची सरकारी माहिती आहे. अजून कोणत्या पिकाचा भाव हवा आहे?"*
+
+More than 60% of Indians use a voice call as their first interface, not a screen. Krishi Mitra puts an AI
+agent behind an ordinary phone number. It listens in real time, works out what the farmer needs, calls
+government data sources, and answers aloud in the farmer's language within seconds.
+
+## What it can do
+
+| | |
+| --- | --- |
+| 📈 **Mandi prices** | Live Agmarknet prices for the farmer's district from data.gov.in, falling back to nearby mandis in the state, with the government MSP. **Never invents a price.** |
+| 🌦️ **Weather** | 3-day forecast and rain probability for the district (Open-Meteo) |
+| 🏛️ **Government schemes** | PM-KISAN, PMFBY, KCC, PM-KUSUM, PM-KMY, e-NAM and more: benefit, eligibility, how to apply, helplines |
+| 🐛 **Crop problems** | Season- and region-aware diagnosis with safe, low-cost steps first, and always a referral to the KVK |
+| 🗣️ **Multilingual** | Detects Hindi, Marathi, Gujarati, Punjabi, English and more as the farmer speaks, and replies in the same language with a native voice |
+| 🧠 **Remembers callers** | District, crops and language saved per phone number, so repeat callers are never asked twice |
+
+## Highlights
+
+- **Real-time conversation.** The reply streams sentence by sentence. The caller can interrupt (barge-in). A "one moment" clip plays while tools run. Silence is handled politely.
+- **Grounded answers.** Gemini calls typed tools over live data. Tools return `ok: false` instead of guesses, and the prompt makes the model say so.
+- **India-aware data layer.** 725 districts with Hindi and misspelt names, about 40 crops with regional names, and Agmarknet spelling quirks handled.
+- **Free to run.** The default speech provider is Azure AI Speech's free tier: 5 hours of calls a month, permanently. Deepgram and Silk are pluggable alternatives.
+- **Secure by default.** Twilio signature validation, an access-coded call-control API, an outbound number allow-list, a non-root container, and phone numbers masked in logs.
+- **Well tested.** 41 tests, including a simulated end-to-end call (streaming, marks, barge-in, superseded turns, provider failures). CI runs lint, tests and a Docker build.
+
 ## How it works
 
+```mermaid
+flowchart LR
+    F(["👩‍🌾 Phone call"]) <--> T[Twilio]
+    T <-->|"media stream<br/>8 kHz μ-law"| C["Call loop"]
+    C <--> S["Speech-to-text<br/>(language detection)"]
+    C <--> G["Gemini agent"]
+    G <--> X["Tools"]
+    X <--> D[("data.gov.in · Open-Meteo<br/>districts · MSP · schemes")]
+    C --> V["Text-to-speech<br/>(voice per language)"] --> T
 ```
-Farmer's phone ─► Twilio ─► /voice/incoming (TwiML) ─► /voice/stream (WebSocket, 8 kHz μ-law)
-                                                          │
-     Azure (or Deepgram) streaming STT ◄──────────────────┤
-                 │ final transcript                       │
-                 ▼                                        │
-          Gemini chat (streamed, tool calls) ── sentences ─► Azure (or Silk) TTS ─► μ-law ─► caller
-                 │
-   get_mandi_prices · get_weather · get_scheme_info · get_crop_advisory · save_farmer_profile
-```
 
-- **District aware:** the caller's district is resolved to the official district + state (`krishi/geo.py`, 725 districts, Hindi and misspelt names). It's saved per phone number (`krishi/profiles.py`, SQLite) so repeat callers aren't asked again.
-- **Honest prices:** live Agmarknet data from data.gov.in. If the district has no data it falls back to other mandis in the state and says so. If nothing is available it says that and offers the MSP. It never invents a price.
-- **Crops:** about 40 crops with Hindi, Roman and some regional names, and MSP values for the current season (`krishi/crops.py`).
-- **Schemes:** 8 central schemes with helplines. State schemes plug into `STATE_SCHEMES` in `krishi/schemes.py` once verified.
-- **Multilingual:** with Azure AI Speech, the bot detects the caller's language as they speak (up to 10 from `AZURE_LANGUAGES`). It replies in that language with a matching neural voice, and the fixed phrases (greeting, "one moment", the silence prompt, goodbye) are translated too (`krishi/phrases.py`). The caller's language is remembered for their next call.
-- **Real-time:** replies stream sentence by sentence, the caller can interrupt the bot, Twilio marks track playback, Deepgram reconnects, and the bot prompts after silence and hangs up after a long silence.
-- **Security:** Twilio signature checks on webhooks and the media stream. Outbound calls and tokens need `APP_ACCESS_CODE`, and outbound calls only go to `OUTBOUND_ALLOWED_NUMBERS`.
+See [docs/architecture.md](docs/architecture.md) for the full turn sequence and design decisions.
 
-## Speech provider: Azure AI Speech (free tier)
-
-The default listener and voice is Microsoft Azure AI Speech on the **free F0 tier**. It doesn't expire: every month you get 5 hours of real-time speech recognition and 0.5 million characters of neural text-to-speech. That is roughly 100 calls of 3 minutes each per month.
-
-1. Create a free Azure account at https://azure.microsoft.com/free. A card is asked for to verify identity, but the F0 tier is not charged.
-2. In the Azure portal, create a **Speech** resource and choose pricing tier **Free F0** and region **Central India**.
-3. Copy **Key 1** and the region into `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION`.
-4. Set `AZURE_LANGUAGES` to the languages your farmers speak.
-
-Limits of the free tier:
-- Free F0 allows only a small number of calls at the same time, so it suits a pilot. Upgrade the same resource to Standard S0 (pay per use) when needed. Nothing else changes.
-- When the monthly free hours run out, recognition stops until the next month. The bot apologises and the call ends.
-
-Deepgram and Silk still work: leave `AZURE_SPEECH_KEY` empty, or set `STT_PROVIDER` / `TTS_PROVIDER`.
-
-## Run locally
+## Quick start
 
 ```bash
 git clone https://github.com/namasteyy/Krishi-Mitra.git
 cd Krishi-Mitra
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements-dev.txt
-cp .env.example .env   # fill in your keys
-uvicorn app:app --reload
+python3 -m venv .venv && source .venv/bin/activate
+make install
+cp .env.example .env        # add your keys; see docs/configuration.md
+make dev                    # http://localhost:8000
 ```
 
-The app runs at http://localhost:8000. Run the tests with `pytest`.
+To take real phone calls locally, expose the server with `ngrok http 8000`, set `PUBLIC_HOST`, and point your
+Twilio number's voice webhook at `https://<PUBLIC_HOST>/voice/incoming`. See
+[docs/deployment.md](docs/deployment.md).
 
-To test real calls locally, expose the server with a tunnel (for example `ngrok http 8000`). Set `PUBLIC_HOST` to the tunnel hostname, and point your Twilio number's Voice webhook to `https://<PUBLIC_HOST>/voice/incoming` (HTTP POST).
-
-## Deploy
-
-Phone calls keep a WebSocket open for the whole call, and call state lives in memory. **Vercel serverless functions can't do that**, so the web page works there but the phone line won't. Deploy the included `Dockerfile` to a host that runs a long-lived process, such as Render, Railway, Fly.io or a VM:
-
-1. Set the environment variables from `.env.example` on the host.
-2. Set `PUBLIC_HOST` to the deployed hostname.
-3. In the Twilio console, set the phone number's Voice webhook to `https://<PUBLIC_HOST>/voice/incoming`.
-4. Mount persistent storage for `DB_PATH` if the host's disk is temporary, otherwise farmer profiles reset on redeploy.
-
-## Project layout
-
-| Path | What |
+| Command | |
 | --- | --- |
-| `app.py` | FastAPI routes (web, Twilio webhooks, media stream) |
-| `krishi/phone.py` | Real-time call loop: STT, turn taking, barge-in, streaming replies |
-| `krishi/tools.py` | Tools Gemini can call (mandi, weather, schemes, advisory, profile) |
-| `krishi/sessions.py` | System prompt and chat sessions (expire after 1 h idle) |
-| `krishi/geo.py`, `krishi/data/districts.json` | District and state normalisation |
-| `krishi/crops.py` | Crop names and MSP (**update MSP each season**) |
-| `krishi/schemes.py` | Central and state schemes |
-| `krishi/profiles.py` | Farmer profiles by phone number |
-| `krishi/stt.py` | Streaming speech recognition (Azure with language detection, or Deepgram) |
-| `krishi/tts.py`, `krishi/audio.py` | Text-to-speech (Azure voices per language, or Silk) and μ-law conversion |
-| `krishi/phrases.py` | Fixed phrases in 10 languages (**have native speakers review**) |
-| `krishi/security.py` | Twilio signature checks and access code |
+| `make dev` | Run with auto-reload |
+| `make test` | Run the test suite |
+| `make lint` / `make format` | Ruff lint and format |
+| `make check` | Everything CI runs |
+| `make docker` | Build and run the container |
 
-## Known limitations
+## Project structure
 
-- **Languages:** works best with 3–5 candidate languages in `AZURE_LANGUAGES`. Hinglish may be detected as either Hindi or English. The phrase translations in `krishi/phrases.py` should be checked by native speakers. Check the Punjabi voice name (`pa-IN-VaaniNeural`) in the Azure voice gallery, and override it with `AZURE_VOICES` if needed.
-- **State schemes** are not filled in yet.
-- **Crop advice** comes from Gemini with safety rules, not from a verified knowledge base, and it always points farmers to their KVK before they spray chemicals.
+```
+krishi/
+├── main.py              # FastAPI app factory
+├── config.py            # every setting, from environment variables
+├── security.py          # Twilio signatures, access code
+├── api/                 # HTTP + WebSocket routes (thin)
+│   ├── web.py           #   landing page, health, text/voice chat
+│   ├── telephony.py     #   Twilio webhooks, media stream, call control
+│   └── static/          #   landing page
+├── telephony/           # the live phone call
+│   ├── call.py          #   turn-taking, barge-in, streamed replies, silence
+│   ├── stream.py        #   Twilio media-stream protocol
+│   └── twilio_api.py    #   REST + TwiML helpers
+├── speech/              # provider-neutral speech
+│   ├── stt.py           #   Azure (language detection) / Deepgram
+│   ├── tts.py           #   Azure (voice per language) / Silk
+│   ├── audio.py         #   PCM ↔ μ-law, resampling
+│   └── phrases.py       #   fixed phrases in 10 languages
+├── agent/               # the brain
+│   ├── prompts.py       #   system prompt, per caller and channel
+│   ├── sessions.py      #   Gemini chat sessions with expiry
+│   └── tools.py         #   mandi, weather, schemes, advisory, profile
+├── knowledge/           # pure domain data, no network
+│   ├── geo.py           #   district → state normalisation
+│   ├── crops.py         #   crop aliases + MSP
+│   ├── schemes.py       #   central (and state) schemes
+│   └── data/districts.json
+└── storage/profiles.py  # farmer profiles (SQLite)
+tests/                   # mirrors krishi/
+docs/                    # architecture, configuration, deployment, extending
+```
+
+## Tech stack
+
+**Python 3.13 · FastAPI · asyncio** · Google **Gemini** (streaming tool calls) · **Azure AI Speech** (streaming STT with
+continuous language detection, neural TTS) · **Twilio** Voice and Media Streams · data.gov.in **Agmarknet** ·
+**Open-Meteo** · SQLite · Docker · GitHub Actions · Ruff · Pytest
+
+## Roadmap
+
+- [ ] Verified state schemes for the pilot states
+- [ ] SMS summary after each call (prices and helpline numbers)
+- [ ] Missed-call callback number through an Indian telephony provider
+- [ ] Handoff to the Kisan Call Centre (1800-180-1551) on request
+- [ ] Photo-based disease diagnosis via a WhatsApp link
+- [ ] Postgres for profiles when running more than one instance
+
+## Contributing
+
+Pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). Corrections to MSP values, scheme details
+and translations are especially valuable: please cite an official source.
+
+## License
+
+[MIT](LICENSE)
