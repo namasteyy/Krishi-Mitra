@@ -7,3 +7,4 @@ google-genai>=3.6,<4
 requests>=2.34,<3
 twilio>=9.13,<10
 audioop-lts>=0.2.2; python_version >= "3.13"
+azure-cognitiveservices-speech>=1.53,<2

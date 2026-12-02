@@ -1,8 +1,9 @@
 """Real-time phone conversation over a Twilio bidirectional Media Stream.
 
 Flow per call:
-  Twilio audio (8 kHz mu-law) -> Deepgram streaming STT -> Gemini (streamed, with tools)
-  -> sentence-by-sentence Silk TTS -> mu-law frames back to Twilio.
+  Twilio audio (8 kHz mu-law) -> streaming STT (Azure or Deepgram, see stt.py)
+  -> Gemini (streamed, with tools) -> sentence-by-sentence TTS in the caller's language
+  -> mu-law frames back to Twilio.
 
 Playback tracking uses Twilio "mark" messages, so we know when the caller has actually
 heard the reply. A caller who talks over the bot interrupts it ("clear" message).
@@ -20,21 +21,12 @@ import urllib.parse
 
 from fastapi import WebSocket, WebSocketDisconnect
 
-from . import audio, config, profiles, security, tts
+from . import audio, config, phrases, profiles, security, stt, tts
 from .sessions import chats
 
 log = logging.getLogger("krishi.phone")
 
-FILLERS = [
-    "Ek minute bhai, jaankari nikaal raha hoon.",
-    "Thoda samay dijiye ji, abhi dekhta hoon.",
-    "Bas ek moment, pata karta hoon.",
-]
-SILENCE_PROMPT = "Kya aap line par hain? Aur kuch poochna hai?"
-ERROR_REPLY = "Maaf kijiye, abhi jawab dene mein dikkat aa rahi hai. Kripya dobara poochiye."
-GOODBYE = "Dhanyavaad kisan bhai. Kabhi bhi dobara call kijiye. Namaste."
-
-_filler_frames: list = []
+_filler_frames: dict = {}  # language code -> list of pre-encoded filler clips
 active_calls: dict = {}  # stream_sid -> Call
 
 _SENTENCE_END = re.compile(r"[.!?।॥\n]+[\"')\]]*\s")
@@ -62,16 +54,27 @@ def caller_from_webhook(params: dict) -> str:
     return "" if number.startswith("client:") else number
 
 
+async def filler_clips(lang: str) -> list:
+    """'One moment' clips for a language, synthesised once and cached."""
+    code = phrases.base(lang) if config.TTS_SCRIPT != "roman" else "hi-roman"
+    if code in _filler_frames or not tts.enabled():
+        return _filler_frames.get(code, [])
+    clips = []
+    for text in phrases.get("fillers", lang):
+        wav = await asyncio.to_thread(tts.synthesize_wav, text, lang)
+        if wav:
+            clips.append(audio.pcm_to_frames(audio.strip_wav_header(wav), tts.sample_rate()))
+    _filler_frames[code] = clips
+    return clips
+
+
 async def prepare_fillers() -> None:
-    """Pre-synthesise 'one moment' fillers so they can play instantly while tools run."""
+    """Pre-synthesise Hindi fillers at startup; other languages are cached on first use."""
     if not tts.enabled():
         log.info("TTS not configured; skipping filler pre-synthesis")
         return
-    for text in FILLERS:
-        wav = await asyncio.to_thread(tts.synthesize_wav, text)
-        if wav:
-            _filler_frames.append(audio.pcm_to_frames(audio.strip_wav_header(wav), config.SILK_SAMPLE_HZ))
-    log.info("Cached %d filler clips", len(_filler_frames))
+    clips = await filler_clips("hi")
+    log.info("Cached %d filler clips (tts=%s, stt=%s)", len(clips), config.TTS_PROVIDER, config.STT_PROVIDER)
 
 
 async def _hangup(call_sid: str) -> None:
@@ -99,9 +102,9 @@ class Call:
         self.chat_thread_lock = threading.Lock()  # one Gemini request per chat at a time
         self.speak_lock = asyncio.Lock()
 
-        self.dg = None
-        self.dg_ctx = None
-        self.dg_reconnects = 0
+        self.stt = None
+        self.stt_restarts = 0
+        self.lang = ""  # detected language of the caller, e.g. "mr-IN"
 
         self.buffer: list = []
         self.turn_id = 0
@@ -180,8 +183,8 @@ class Call:
             try:
                 if not tts.enabled():
                     raise RuntimeError("TTS not configured")
-                enc = audio.UlawEncoder(config.SILK_SAMPLE_HZ)
-                async with contextlib.aclosing(tts.stream_pcm(text)) as stream:
+                enc = audio.UlawEncoder(tts.sample_rate())
+                async with contextlib.aclosing(tts.stream_pcm(text, self.lang or "hi")) as stream:
                     async for pcm in stream:
                         if epoch != self._speech_epoch:
                             return
@@ -220,9 +223,13 @@ class Call:
             log.warning("[%s] Polly fallback failed: %s", self.call_sid[:8], e)
 
     async def play_filler(self) -> None:
-        if _filler_frames and not self.speaking:
-            await self.send_frames(random.choice(_filler_frames))
+        clips = await filler_clips(self.lang or "hi")
+        if clips and not self.speaking:
+            await self.send_frames(random.choice(clips))
             await self.send_mark()
+
+    def phrase(self, key: str) -> str:
+        return phrases.get(key, self.lang or "hi")
 
     # ---------- conversation ----------
     def on_utterance(self, text: str) -> None:
@@ -265,7 +272,7 @@ class Call:
                 if isinstance(item, Exception):
                     log.warning("[%s] Gemini error: %s", self.call_sid[:8], item)
                     filler.cancel()
-                    await self.speak(ERROR_REPLY)
+                    await self.speak(self.phrase("error"))
                     return
                 buf += item
                 sentences, buf = split_sentences(buf)
@@ -293,107 +300,84 @@ class Call:
 
     async def greet(self) -> None:
         p = profiles.get(self.caller) if self.caller else {}
+        if p.get("language") and not self.lang:
+            self.lang = p["language"]
         if p.get("district"):
             name = f" {p['name']} ji" if p.get("name") else ""
-            text = (f"Namaste{name}, Kisan Sahayak mein phir se swagat hai. "
-                    f"Aaj {p['district']} ke liye mandi bhav, mausam, fasal ya yojana, kya jaankari chahiye?")
+            text = self.phrase("greet_back").format(name=name, district=p["district"])
         else:
-            text = ("Namaste, main Kisan Sahayak hoon. Mandi bhav, mausam, fasal ki bimari aur sarkari "
-                    "yojana ke baare mein apni bhasha mein poochiye. Aap kis zile se bol rahe hain?")
+            text = self.phrase("greet_new")
         await self.speak(text)
 
     # ---------- speech-to-text ----------
     async def connect_stt(self) -> None:
-        from deepgram import AsyncDeepgramClient
+        self.stt = stt.create(self)
+        await self.stt.start()
 
-        dg = AsyncDeepgramClient(api_key=config.DEEPGRAM_API_KEY)
-        self.dg_ctx = dg.listen.v1.connect(
-            model=config.DEEPGRAM_MODEL,
-            language=config.DEEPGRAM_LANGUAGE,
-            encoding="mulaw",
-            sample_rate=8000,
-            channels=1,
-            smart_format=True,
-            interim_results=True,
-            utterance_end_ms=1000,
-            vad_events=True,
-            endpointing=300,
-        )
-        self.dg = await self.dg_ctx.__aenter__()
-        self.spawn(self._stt_loop(self.dg))
+    async def close_stt(self) -> None:
+        provider, self.stt = self.stt, None
+        if provider:
+            await provider.close()
 
-    async def _stt_loop(self, conn) -> None:
-        try:
-            async for msg in conn:
-                if isinstance(msg, (bytes, bytearray)):
-                    continue
-                await self.on_stt_message(msg)
-        except asyncio.CancelledError:
+    async def stt_interim(self, text: str) -> None:
+        self.last_activity = time.monotonic()
+        await self._maybe_barge_in(text)
+
+    async def stt_final(self, text: str, lang: str, end: bool) -> None:
+        self.last_activity = time.monotonic()
+        await self._maybe_barge_in(text)
+        if lang:
+            self._set_language(lang)
+        self.buffer.append(text)
+        if end:
+            self._flush()
+
+    async def stt_utterance_end(self) -> None:
+        self._flush()
+
+    async def stt_closed(self, error: str | None) -> None:
+        if self.closed:
             return
-        except Exception as e:  # noqa: BLE001
-            log.warning("[%s] Deepgram stream error: %s", self.call_sid[:8], e)
-        if self.closed or conn is not self.dg:
-            return
-        if self.dg_reconnects < 2:
-            self.dg_reconnects += 1
-            log.info("[%s] reconnecting Deepgram (attempt %d)", self.call_sid[:8], self.dg_reconnects)
+        log.warning("[%s] speech recognition stopped: %s", self.call_sid[:8], error)
+        await self.close_stt()
+        if self.stt_restarts < 2:
+            self.stt_restarts += 1
             try:
-                await self.close_stt()
                 await self.connect_stt()
+                log.info("[%s] speech recognition restarted", self.call_sid[:8])
                 return
             except Exception as e:  # noqa: BLE001
-                log.warning("[%s] Deepgram reconnect failed: %s", self.call_sid[:8], e)
-        await self.speak(ERROR_REPLY)
+                log.warning("[%s] restart failed: %s", self.call_sid[:8], e)
+        await self.speak(self.phrase("error"))
         await self.end_call()
 
-    async def on_stt_message(self, msg) -> None:
-        d = msg if isinstance(msg, dict) else (msg.model_dump() if hasattr(msg, "model_dump") else {})
-        kind = d.get("type")
-        if kind == "UtteranceEnd":
-            self._flush()
-            return
-        if kind != "Results":
-            return
-        alts = (d.get("channel") or {}).get("alternatives") or []
-        text = (alts[0].get("transcript") if alts else "") or ""
-        text = text.strip()
-        if not text:
-            return
-        self.last_activity = time.monotonic()
+    async def _maybe_barge_in(self, text: str) -> None:
         if (config.BARGE_IN_ENABLED and self.speaking
                 and len(text.split()) >= config.BARGE_IN_MIN_WORDS):
             await self.interrupt(text)
-        if d.get("is_final"):
-            self.buffer.append(text)
-            if d.get("speech_final"):
-                self._flush()
+
+    def _set_language(self, lang: str) -> None:
+        if phrases.base(lang) == phrases.base(self.lang) and self.lang:
+            return
+        self.lang = lang
+        log.info("[%s] caller language: %s", self.call_sid[:8], lang)
+        if self.caller:
+            profiles.save(self.caller, language=lang)
 
     def _flush(self) -> None:
         utterance = " ".join(self.buffer).strip()
         self.buffer = []
-        if utterance:
-            self.on_utterance(utterance)
-
-    async def close_stt(self) -> None:
-        dg, ctx = self.dg, self.dg_ctx
-        self.dg, self.dg_ctx = None, None
-        if dg:
-            try:
-                await dg.send_close_stream()
-            except Exception:  # noqa: BLE001
-                pass
-        if ctx:
-            try:
-                await ctx.__aexit__(None, None, None)
-            except Exception:  # noqa: BLE001
-                pass
+        if not utterance:
+            return
+        if self.lang and config.STT_PROVIDER == "azure":
+            # Scripts are shared (Hindi/Marathi both use Devanagari), so tell Gemini explicitly.
+            name = phrases.LANGUAGE_NAMES.get(phrases.base(self.lang), self.lang)
+            utterance = f"[Caller is speaking {name}] {utterance}"
+        self.on_utterance(utterance)
 
     async def on_audio(self, payload: str) -> None:
-        if self.dg:
-            try:
-                await self.dg.send_media(base64.b64decode(payload))
-            except Exception:  # noqa: BLE001 - reconnect logic in _stt_loop handles a dead socket
-                pass
+        if self.stt and payload:
+            await self.stt.send(base64.b64decode(payload))
 
     # ---------- lifecycle ----------
     async def watchdog(self) -> None:
@@ -404,13 +388,13 @@ class Call:
             idle = time.monotonic() - self.last_activity
             if idle >= config.SILENCE_HANGUP_SECONDS:
                 log.info("[%s] silent for %ds, ending call", self.call_sid[:8], int(idle))
-                await self.speak(GOODBYE)
+                await self.speak(self.phrase("goodbye"))
                 await asyncio.sleep(6)  # let the goodbye play
                 await self.end_call()
                 return
             if idle >= config.SILENCE_PROMPT_SECONDS and not self.prompted_silence:
                 self.prompted_silence = True
-                await self.speak(SILENCE_PROMPT)
+                await self.speak(self.phrase("silence"))
 
     async def end_call(self) -> None:
         await _hangup(self.call_sid)
@@ -458,7 +442,7 @@ async def handle_media_stream(ws: WebSocket) -> None:
                     await call.connect_stt()
                 except Exception as e:  # noqa: BLE001
                     log.error("[%s] could not start speech recognition: %s", call.call_sid[:8], e)
-                    await call.speak(ERROR_REPLY)
+                    await call.speak(call.phrase("error"))
                     await call.end_call()
                     break
                 call.spawn(call.watchdog())

@@ -27,13 +27,31 @@ DEEPGRAM_API_KEY = os.getenv("DEEPGRAM_API_KEY", "")
 DEEPGRAM_MODEL = os.getenv("DEEPGRAM_MODEL", "nova-3")
 DEEPGRAM_LANGUAGE = os.getenv("DEEPGRAM_LANGUAGE", "multi")
 
+# Microsoft Azure AI Speech (free F0 tier: 5 h/month real-time STT, 0.5M chars/month neural TTS).
+AZURE_SPEECH_KEY = os.getenv("AZURE_SPEECH_KEY", "")
+AZURE_SPEECH_REGION = os.getenv("AZURE_SPEECH_REGION", "centralindia")
+# Languages the caller may speak (continuous language detection, max 10). Fewer = more accurate.
+AZURE_LANGUAGES = [
+    x.strip() for x in os.getenv("AZURE_LANGUAGES", "hi-IN,en-IN,mr-IN,gu-IN,pa-IN").split(",") if x.strip()
+][:10]
+# Optional voice overrides, e.g. "hi-IN=hi-IN-MadhurNeural,ta-IN=ta-IN-ValluvarNeural"
+AZURE_VOICES = dict(
+    pair.split("=", 1) for pair in os.getenv("AZURE_VOICES", "").split(",") if "=" in pair
+)
+AZURE_SILENCE_MS = _int("AZURE_SILENCE_MS", 800)
+
+# Which providers to use. Default: Azure when a key is set, otherwise Deepgram / Silk.
+STT_PROVIDER = (os.getenv("STT_PROVIDER") or ("azure" if AZURE_SPEECH_KEY else "deepgram")).strip().lower()
+TTS_PROVIDER = (os.getenv("TTS_PROVIDER") or ("azure" if AZURE_SPEECH_KEY else "silk")).strip().lower()
+
 SILK_ENDPOINT = os.getenv("SILK_ENDPOINT", "")
 SILK_API_KEY = os.getenv("SILK_API_KEY", "")
 SILK_VOICE_ID = os.getenv("SILK_VOICE_ID", "") or "muga"
 SILK_SAMPLE_HZ = _int("SILK_SAMPLE_HZ", 24000)
 # "roman": the TTS voice expects Hindi written in Latin script (Silk's Hindi voice does).
 # "native": the TTS voice can read Devanagari / regional scripts directly.
-TTS_SCRIPT = os.getenv("TTS_SCRIPT", "roman").strip().lower()
+# Azure voices read native scripts, so the default follows the TTS provider.
+TTS_SCRIPT = (os.getenv("TTS_SCRIPT") or ("native" if TTS_PROVIDER == "azure" else "roman")).strip().lower()
 
 # --- Data sources ---
 DATAGOV_API_KEY = os.getenv("DATAGOV_API_KEY", "")
